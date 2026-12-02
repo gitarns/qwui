@@ -302,6 +302,15 @@ starts anyway, `/ready` answers 503 and `/login` answers 503 with
 `OIDC_REDIRECT_URL`, or an unreadable `OIDC_CA_FILE`, still stops qwui at
 startup. The Helm chart's readiness probe uses `/ready`.
 
+### Signing key rotation
+
+The provider's signing keys (JWKS) are fetched with discovery. Providers
+rotate them (Dex: a new key every 6 hours, old ones dropped after a day), so
+when no known key verifies an ID token's signature, qwui discovers the
+provider again and verifies the token once more. At most one such refresh
+runs per 60 s, so a stream of bad tokens cannot hammer the provider. Every
+failed login callback is logged with its cause (`OIDC callback failed: ...`).
+
 ## Provider reachable through an internal URL
 
 The browser and qwui do not always reach the provider the same way: in
