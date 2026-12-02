@@ -82,12 +82,18 @@ impl StateStore {
 struct AppState {
     config: Config,
     client: ReqwestClient,
-    // Filled by the background discovery (oidc::spawn_discovery); empty while
-    // the provider has not been reached, or when OIDC is disabled.
-    oidc: oidc::ProviderCell,
-    // qwui's own HTTP client to the provider (internal URL, extra CA).
-    oidc_http: Option<oidc::OidcHttp>,
+    // The provider, filled by the background discovery (oidc::spawn_discovery)
+    // and refreshed when its signing keys rotate; None when OIDC is disabled.
+    oidc: Option<Arc<oidc::Oidc>>,
     state_store: StateStore,
+}
+
+impl AppState {
+    /// The discovered provider; None while it has not been reached, or when
+    /// OIDC is disabled.
+    fn provider(&self) -> Option<Arc<oidc::Provider>> {
+        self.oidc.as_ref().and_then(|o| o.get())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -312,8 +318,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    let oidc_cell: oidc::ProviderCell = Default::default();
-    let mut oidc_http = None;
+    let mut oidc_state = None;
     if config.oidc_enabled {
         if config.oidc_client_id.is_empty()
             || config.oidc_secret.is_empty()
@@ -341,15 +346,15 @@ async fn main() -> Result<()> {
             "internal_url": config.oidc_internal_url,
             "ca_file": config.oidc_ca_file,
         }));
-        oidc::spawn_discovery(settings, http.clone(), oidc_cell.clone());
-        oidc_http = Some(http);
+        let o = oidc::Oidc::new(settings, http);
+        oidc::spawn_discovery(o.clone());
+        oidc_state = Some(o);
     }
 
     let state = AppState {
         config: config.clone(),
         client,
-        oidc: oidc_cell,
-        oidc_http,
+        oidc: oidc_state,
         state_store: StateStore::new(),
     };
 
@@ -548,12 +553,13 @@ async fn login_handler(
     if !app_state.config.oidc_enabled {
         return (StatusCode::INTERNAL_SERVER_ERROR, "OIDC not enabled").into_response();
     }
-    let client = match app_state.oidc.get() {
-        Some(p) => &p.client,
+    let provider = match app_state.provider() {
+        Some(p) => p,
         None => return provider_unavailable(),
     };
 
-    let (auth_url, csrf_token, nonce) = client
+    let (auth_url, csrf_token, nonce) = provider
+        .client
         .authorize_url(
             AuthenticationFlow::<CoreResponseType>::AuthorizationCode,
             CsrfToken::new_random,
@@ -605,44 +611,34 @@ async fn auth_callback(
 
     let stored_nonce: Option<String> = session.get("oidc_nonce").await.unwrap();
 
-    let (client, http) = match (app_state.oidc.get(), app_state.oidc_http.as_ref()) {
-        (Some(p), Some(h)) => (&p.client, h.clone()),
+    let (oidc, provider) = match (app_state.oidc.as_ref(), app_state.provider()) {
+        (Some(o), Some(p)) => (o, p),
         _ => return provider_unavailable(),
     };
-    let token_response = match client
+    let http = oidc.http().clone();
+    let token_response = match provider
+        .client
         .exchange_code(openidconnect::AuthorizationCode::new(params.code))
         .request_async(move |req| async move { http.execute(req).await })
         .await
     {
         Ok(token) => token,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to exchange token: {}", e),
-            )
-                .into_response()
-        }
+        Err(e) => return callback_failure(StatusCode::INTERNAL_SERVER_ERROR, "Failed to exchange token", &e),
     };
 
     let id_token = match token_response.id_token() {
         Some(token) => token,
-        None => return (StatusCode::INTERNAL_SERVER_ERROR, "No ID token received").into_response(),
+        None => return callback_failure(StatusCode::INTERNAL_SERVER_ERROR, "No ID token received", &""),
     };
 
     let nonce = match stored_nonce {
         Some(n) => Nonce::new(n),
-        None => return (StatusCode::BAD_REQUEST, "Missing stored nonce").into_response(),
+        None => return callback_failure(StatusCode::BAD_REQUEST, "Missing stored nonce", &""),
     };
 
-    let claims = match id_token.claims(&client.id_token_verifier(), &nonce) {
+    let claims = match oidc.verify_id_token(&provider, id_token, &nonce).await {
         Ok(claims) => claims,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to verify ID token: {}", e),
-            )
-                .into_response()
-        }
+        Err(e) => return callback_failure(StatusCode::INTERNAL_SERVER_ERROR, "Failed to verify ID token", &e),
     };
 
     let user = User {
@@ -696,12 +692,12 @@ async fn logout_handler(
     // Clearing our cookie is not a logout: the provider keeps its own SSO
     // session, so the next /login would silently re-authenticate. Hand the
     // user to the provider so it ends its session too.
-    let end_session = match app_state.oidc.get().and_then(|p| p.end_session.as_ref()) {
+    let end_session = match app_state.provider().and_then(|p| p.end_session.clone()) {
         Some(e) => e,
         None => return Redirect::to("/").into_response(),
     };
 
-    let mut url = match reqwest::Url::parse(end_session) {
+    let mut url = match reqwest::Url::parse(&end_session) {
         Ok(u) => u,
         Err(e) => {
             error!("Invalid end_session_endpoint {}: {}", end_session, e);
@@ -725,6 +721,15 @@ async fn logout_handler(
     Redirect::to(url.as_str()).into_response()
 }
 
+/// A failed login callback: logged with its cause (the response alone used to
+/// be the only trace), then answered.
+fn callback_failure(status: StatusCode, what: &str, cause: &dyn std::fmt::Display) -> Response {
+    let cause = cause.to_string();
+    let message = if cause.is_empty() { what.to_string() } else { format!("{what}: {cause}") };
+    error!("OIDC callback failed: {message}");
+    (status, message).into_response()
+}
+
 /// The provider has not been discovered yet (unreachable at startup).
 fn provider_unavailable() -> Response {
     (
@@ -737,7 +742,7 @@ fn provider_unavailable() -> Response {
 
 /// Readiness: 503 while OIDC is enabled and its provider not yet discovered.
 async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
-    if state.config.oidc_enabled && state.oidc.get().is_none() {
+    if state.config.oidc_enabled && state.provider().is_none() {
         (StatusCode::SERVICE_UNAVAILABLE, "waiting for OIDC discovery").into_response()
     } else {
         (StatusCode::OK, "ready").into_response()

@@ -19,25 +19,34 @@
 //! Discovery runs in a background task with a backoff, so a provider that is
 //! down at startup no longer crashes qwui: `/ready` answers 503 and `/login`
 //! asks to retry until it succeeds.
+//!
+//! The provider's signing keys (JWKS) come with discovery. Providers rotate
+//! them (Dex: every 6 hours, old keys dropped after a day), so an ID token
+//! whose signature none of the known keys verifies triggers a new discovery
+//! and one more verification, at most once per `REFRESH_INTERVAL`.
 
 use anyhow::{bail, Context, Result};
 use openidconnect::{
-    core::{CoreClient, CoreProviderMetadata},
-    http as oidc_http, ClientId, ClientSecret, HttpRequest, HttpResponse, IssuerUrl, RedirectUrl,
+    core::{CoreClient, CoreIdToken, CoreIdTokenClaims, CoreProviderMetadata},
+    http as oidc_http, ClaimsVerificationError, ClientId, ClientSecret, HttpRequest, HttpResponse,
+    IssuerUrl, Nonce, RedirectUrl,
 };
 use serde_json::Value;
 use std::{
     fmt,
-    sync::{Arc, OnceLock},
-    time::Duration,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_secs(60);
+/// Minimum time between two discoveries triggered by an unknown signing key,
+/// so a stream of bad tokens cannot make qwui hammer the provider.
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// What discovery produced; set once, read by the auth handlers.
+/// What discovery produced; replaced when the signing keys are refreshed.
 pub struct Provider {
     pub client: CoreClient,
     /// RP-initiated logout endpoint (a browser URL, never rewritten). None
@@ -45,8 +54,110 @@ pub struct Provider {
     pub end_session: Option<String>,
 }
 
-/// Empty until discovery succeeds.
-pub type ProviderCell = Arc<OnceLock<Provider>>;
+/// The provider as last discovered (empty until the first discovery
+/// succeeds), and what is needed to discover it again.
+pub struct Oidc {
+    settings: Settings,
+    http: OidcHttp,
+    provider: RwLock<Option<Arc<Provider>>>,
+    /// When the last refresh ran; held while one runs, so concurrent callbacks
+    /// wait for it instead of starting their own.
+    last_refresh: tokio::sync::Mutex<Option<Instant>>,
+    refresh_interval: Duration,
+}
+
+impl Oidc {
+    pub fn new(settings: Settings, http: OidcHttp) -> Arc<Self> {
+        Self::with_refresh_interval(settings, http, REFRESH_INTERVAL)
+    }
+
+    pub fn with_refresh_interval(
+        settings: Settings,
+        http: OidcHttp,
+        refresh_interval: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            settings,
+            http,
+            provider: RwLock::new(None),
+            last_refresh: tokio::sync::Mutex::new(None),
+            refresh_interval,
+        })
+    }
+
+    pub fn http(&self) -> &OidcHttp {
+        &self.http
+    }
+
+    /// The current provider; None until the first discovery succeeds.
+    pub fn get(&self) -> Option<Arc<Provider>> {
+        self.provider.read().ok().and_then(|p| p.clone())
+    }
+
+    fn set(&self, provider: Provider) -> Arc<Provider> {
+        let provider = Arc::new(provider);
+        if let Ok(mut p) = self.provider.write() {
+            *p = Some(provider.clone());
+        }
+        provider
+    }
+
+    /// A provider newer than `seen`: discovered now, or by a concurrent
+    /// refresh. None when the last refresh is too recent or discovery fails.
+    pub async fn refresh(&self, seen: &Arc<Provider>) -> Option<Arc<Provider>> {
+        let mut last = self.last_refresh.lock().await;
+        if let Some(current) = self.get() {
+            if !Arc::ptr_eq(&current, seen) {
+                return Some(current);
+            }
+        }
+        if let Some(at) = *last {
+            if at.elapsed() < self.refresh_interval {
+                warn!(
+                    "OIDC provider keys refreshed {}s ago, not again before {}s",
+                    at.elapsed().as_secs(),
+                    self.refresh_interval.as_secs()
+                );
+                return None;
+            }
+        }
+        *last = Some(Instant::now());
+        match discover(&self.settings, &self.http).await {
+            Ok(provider) => {
+                info!("OIDC provider rediscovered (signing keys refreshed): {}", self.settings.issuer.as_str());
+                Some(self.set(provider))
+            }
+            Err(e) => {
+                error!("OIDC rediscovery of {} failed: {e:#}", self.settings.issuer.as_str());
+                None
+            }
+        }
+    }
+
+    /// The claims of `id_token`, verified with the provider's keys. When no
+    /// known key verifies the signature (the provider rotated its keys), the
+    /// provider is discovered again and the token verified once more.
+    pub async fn verify_id_token(
+        &self,
+        provider: &Arc<Provider>,
+        id_token: &CoreIdToken,
+        nonce: &Nonce,
+    ) -> Result<CoreIdTokenClaims, ClaimsVerificationError> {
+        match id_token.claims(&provider.client.id_token_verifier(), nonce) {
+            Ok(claims) => Ok(claims.clone()),
+            Err(ClaimsVerificationError::SignatureVerification(e)) => {
+                warn!("ID token signature not verified with the known keys ({e}), refreshing them");
+                match self.refresh(provider).await {
+                    Some(fresh) => id_token
+                        .claims(&fresh.client.id_token_verifier(), nonce)
+                        .cloned(),
+                    None => Err(ClaimsVerificationError::SignatureVerification(e)),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct HttpError(String);
@@ -217,12 +328,13 @@ pub async fn discover(settings: &Settings, http: &OidcHttp) -> Result<Provider> 
     })
 }
 
-/// Discovers in the background until it succeeds, then fills `cell`.
-pub fn spawn_discovery(settings: Settings, http: OidcHttp, cell: ProviderCell) {
+/// Discovers in the background until it succeeds, then sets the provider.
+pub fn spawn_discovery(oidc: Arc<Oidc>) {
     tokio::spawn(async move {
+        let (settings, http) = (&oidc.settings, &oidc.http);
         let mut delay = FIRST_RETRY;
         loop {
-            match discover(&settings, &http).await {
+            match discover(settings, http).await {
                 Ok(provider) => {
                     info!("OIDC provider discovered: {}", settings.issuer.as_str());
                     match &provider.end_session {
@@ -232,7 +344,7 @@ pub fn spawn_discovery(settings: Settings, http: OidcHttp, cell: ProviderCell) {
                              the local session, the provider SSO session will survive"
                         ),
                     }
-                    let _ = cell.set(provider);
+                    oidc.set(provider);
                     return;
                 }
                 Err(e) => {
@@ -385,21 +497,170 @@ mod tests {
             .unwrap();
         let internal = format!("http://{addr}/dex");
         let http = OidcHttp::new(ISSUER, Some(&internal), None).unwrap();
-        let cell: ProviderCell = Default::default();
-        spawn_discovery(settings(), http, cell.clone());
+        let oidc = Oidc::new(settings(), http);
+        spawn_discovery(oidc.clone());
 
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(cell.get().is_none(), "no provider yet");
+        assert!(oidc.get().is_none(), "no provider yet");
 
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
         tokio::spawn(fake_provider(listener, ISSUER));
         for _ in 0..100 {
-            if cell.get().is_some() {
+            if oidc.get().is_some() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("discovery did not succeed after the provider came up");
+    }
+
+    // --- Signing key rotation ---------------------------------------------
+
+    use openidconnect::{
+        core::{CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey},
+        Audience, EmptyAdditionalClaims, JsonWebKeyId, PrivateSigningKey, StandardClaims,
+        SubjectIdentifier,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+
+    fn signing_key(name: &str) -> CoreRsaPrivateSigningKey {
+        let pem = std::fs::read_to_string(format!(
+            "{}/src/testdata/rsa-{name}.pem",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        CoreRsaPrivateSigningKey::from_pem(&pem, Some(JsonWebKeyId::new(name.to_string()))).unwrap()
+    }
+
+    fn jwks(keys: &[&CoreRsaPrivateSigningKey]) -> Value {
+        serde_json::json!({ "keys": keys.iter().map(|k| k.as_verification_key()).collect::<Vec<_>>() })
+    }
+
+    fn id_token(key: &CoreRsaPrivateSigningKey, nonce: &Nonce) -> CoreIdToken {
+        let now = chrono::Utc::now();
+        let claims = CoreIdTokenClaims::new(
+            IssuerUrl::new(ISSUER.to_string()).unwrap(),
+            vec![Audience::new("qwui".to_string())],
+            now + chrono::Duration::minutes(5),
+            now,
+            StandardClaims::new(SubjectIdentifier::new("user".to_string())),
+            EmptyAdditionalClaims {},
+        )
+        .set_nonce(Some(nonce.clone()));
+        CoreIdToken::new(claims, key, CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256, None, None)
+            .unwrap()
+    }
+
+    /// A provider whose published keys the test changes, counting the fetches
+    /// of its key set (one per discovery).
+    async fn rotating_provider(keys: Arc<Mutex<Value>>, fetches: Arc<AtomicUsize>) -> String {
+        use axum::{routing::get, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let internal = format!("http://{}/dex", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/dex/.well-known/openid-configuration",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "issuer": ISSUER,
+                        "authorization_endpoint": format!("{ISSUER}/auth"),
+                        "token_endpoint": format!("{ISSUER}/token"),
+                        "jwks_uri": format!("{ISSUER}/keys"),
+                        "response_types_supported": ["code"],
+                        "subject_types_supported": ["public"],
+                        "id_token_signing_alg_values_supported": ["RS256"],
+                    }))
+                }),
+            )
+            .route(
+                "/dex/keys",
+                get(move || {
+                    let (keys, fetches) = (keys.clone(), fetches.clone());
+                    async move {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        Json(keys.lock().unwrap().clone())
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        internal
+    }
+
+    async fn discovered(internal: &str, interval: Duration) -> (Arc<Oidc>, Arc<Provider>) {
+        let http = OidcHttp::new(ISSUER, Some(internal), None).unwrap();
+        let oidc = Oidc::with_refresh_interval(settings(), http, interval);
+        let provider = oidc.set(discover(&oidc.settings, &oidc.http).await.unwrap());
+        (oidc, provider)
+    }
+
+    #[tokio::test]
+    async fn a_token_signed_with_a_rotated_key_is_verified_after_a_refresh() {
+        let (a, b) = (signing_key("a"), signing_key("b"));
+        let keys = Arc::new(Mutex::new(jwks(&[&a])));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let internal = rotating_provider(keys.clone(), fetches.clone()).await;
+        let (oidc, provider) = discovered(&internal, REFRESH_INTERVAL).await;
+        let nonce = Nonce::new("n".to_string());
+
+        // Known key: verified without fetching the keys again.
+        let claims = oidc.verify_id_token(&provider, &id_token(&a, &nonce), &nonce).await.unwrap();
+        assert_eq!(claims.subject().as_str(), "user");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // The provider rotates: a is gone, tokens are signed with b.
+        *keys.lock().unwrap() = jwks(&[&b]);
+        let token = id_token(&b, &nonce);
+        assert!(token.claims(&provider.client.id_token_verifier(), &nonce).is_err());
+        let claims = oidc.verify_id_token(&provider, &token, &nonce).await.unwrap();
+        assert_eq!(claims.subject().as_str(), "user");
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "one rediscovery");
+        let fresh = oidc.get().unwrap();
+        assert!(!Arc::ptr_eq(&fresh, &provider), "provider replaced");
+
+        // A caller still holding the old provider gets the fresh one, no fetch.
+        oidc.verify_id_token(&provider, &token, &nonce).await.unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn refreshes_are_rate_limited() {
+        let (a, b) = (signing_key("a"), signing_key("b"));
+        let keys = Arc::new(Mutex::new(jwks(&[&a])));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let internal = rotating_provider(keys.clone(), fetches.clone()).await;
+        let (oidc, provider) = discovered(&internal, Duration::from_secs(3600)).await;
+        let nonce = Nonce::new("n".to_string());
+
+        // b is never published: the first failure refreshes, the next ones
+        // within the interval do not.
+        let token = id_token(&b, &nonce);
+        assert!(oidc.verify_id_token(&provider, &token, &nonce).await.is_err());
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        let current = oidc.get().unwrap();
+        for _ in 0..3 {
+            assert!(oidc.verify_id_token(&current, &token, &nonce).await.is_err());
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "no rediscovery within the interval");
+    }
+
+    #[tokio::test]
+    async fn other_verification_errors_do_not_refresh() {
+        let a = signing_key("a");
+        let keys = Arc::new(Mutex::new(jwks(&[&a])));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let internal = rotating_provider(keys, fetches.clone()).await;
+        let (oidc, provider) = discovered(&internal, REFRESH_INTERVAL).await;
+
+        let token = id_token(&a, &Nonce::new("issued".to_string()));
+        let err = oidc
+            .verify_id_token(&provider, &token, &Nonce::new("expected".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClaimsVerificationError::InvalidNonce(_)), "{err:?}");
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 
     #[test]
